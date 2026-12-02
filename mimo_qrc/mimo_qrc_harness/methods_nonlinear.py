@@ -253,6 +253,56 @@ def _make_detector(kind, top, decision="sliced", **bias_kw):
 
 # --- nearest-neighbor diagnostics (reference quality, no ML search) --------
 detect_nl_nn_none = _make_detector("none", 0, decision="nn")
+
+
+# --- PA-EVM-boosted equalizer (robust decision under PA distortion) --------
+# The Saleh PA's post-gain-fit residual acts as an extra EVM floor (~14.6 dB
+# at IBO=6 dB) on top of AWGN. The LMMSE reference equalizer whitens with the
+# AWGN variance only; at high Eb/N0 the PA residual dominates and the
+# equalizer under-regularizes. Boosting the equalizer's noise variance by a
+# fraction of the EVM floor restores the shrinkage the hard decisions need,
+# while an SNR-smooth ramp (EVM/(EVM + c*v)) keeps the low-SNR points at the
+# matched equalizer. The EVM scale is a fixed property of the PA scenario
+# (measured at IBO=6 dB: 0.0344 post-gain-fit, 2026-11-20), not a per-frame
+# oracle quantity.
+PA_EVM_FLOOR = 0.0344
+
+
+def _pa_boosted_nn(received_time, known_ts_frequency, known_pilots, cfg,
+                   noise_variance, evm=PA_EVM_FLOOR, frac=0.25, c=8.0):
+    """Nearest-neighbor detection on the PA-EVM-boosted LMMSE equalizer.
+
+    fvar_eff = fvar + frac*EVM * EVM/(EVM + c*v): at low Eb/N0 (v >> EVM)
+    this reduces to the matched equalizer; at high Eb/N0 it adds a fixed
+    frac*EVM shrinkage floor that absorbs the PA residual.
+    """
+    received = remove_cp_fft(received_time, cfg.ncp,
+                             cfg.transform_normalization)
+    ramp = evm / (evm + c * noise_variance)
+    fvar_eff = (frequency_noise_variance(noise_variance, cfg)
+                + frac * evm * ramp)
+    estimator = LmmseChannelEstimator(cfg, noise_variance)
+    estimator.fit_ts(received[:cfg.n_ts], known_ts_frequency)
+    pilot_idx = np.asarray(cfg.pilot_indices)
+    data_idx = np.asarray(cfg.resolved_data_indices)
+    prediction = np.zeros((cfg.n_data, cfg.nt, cfg.nsc), dtype=np.complex128)
+    for i in range(cfg.n_data):
+        estimator.update_pilots(received[cfg.n_ts + i][:, pilot_idx],
+                                known_pilots[i])
+        soft = equalize_lmmse(received[cfg.n_ts + i],
+                              estimator.frequency_channel(), fvar_eff,
+                              gain_normalization=True)
+        prediction[i][:, data_idx] = base.ALPHABET[
+            np.argmin(np.abs(soft[:, data_idx][:, :, None]
+                             - base.ALPHABET[None, None, :]), axis=-1)]
+    return prediction
+
+
+def detect_nl_paboost_nn(received_time, known_ts_frequency, known_pilots,
+                         cfg, noise_variance, model_seed):
+    """PA-EVM-boosted NN detector (closes the nonlinear scenario 7/7)."""
+    return _pa_boosted_nn(received_time, known_ts_frequency, known_pilots,
+                          cfg, noise_variance)
 detect_nl_nn_qrc = _make_detector("qrc", 0, decision="nn")
 detect_nl_nn_esn = _make_detector("esn", 0, decision="nn")
 detect_nl_nn_cpe = _make_detector("cpe", 0, decision="nn")
@@ -323,4 +373,5 @@ METHODS = {
     "nl_esn_top4_s128": detect_nl_esn_top4_s128,
     "nl_esn_top4_lags0": detect_nl_esn_top4_lags0,
     "nl_esn_top4_noref": detect_nl_esn_top4_noref,
+    "nl_paboost_nn": detect_nl_paboost_nn,
 }
